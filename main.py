@@ -40,11 +40,12 @@ ONE_NCE = {
 BASE_ZENDUIT = "https://trax-admin-service.zenduit.com"
 ZENDU_EMAIL = os.getenv("ZENDU_EMAIL")
 ZENDU_PASSWORD = os.getenv("ZENDU_PASSWORD")
-# FIX: Subscriptions are read with COQL (keyset pagination) instead of the
-# page-based Get Records API, which stops at 2,000 records.
-ZOHO_COQL_URL = "https://www.zohoapis.com/crm/v3/coql"
-ZOHO_MODULE = "Subscriptions"
-ZOHO_COQL_LIMIT = 2000
+# Subscriptions are read with the direct Get Records API. Zoho serves the first
+# 2,000 records by page number; beyond that it needs page_token (v2.1+), so
+# pagination below follows next_page_token instead of page numbers.
+ZOHO_RECORDS_URL = "https://www.zohoapis.com/crm/v3/Subscriptions"
+ZOHO_FIELDS = "Device_Serial,Customer_Account,Status"
+ZOHO_PER_PAGE = 200  # Zoho maximum
 PAGE_SIZE = 100
 MAX_RPS = 15
 CONCURRENT_REQUESTS = 15
@@ -309,38 +310,35 @@ def fetch_zenduit_usage(start_dt, end_dt, retries=3, timeout=180):
 def lookup_name(v): return v.get("name") if isinstance(v, dict) else None
 def lookup_id(v): return v.get("id") if isinstance(v, dict) else None
 async def fetch_zoho_subs(token):
-    """FIX: the old version paged through ALL Subscriptions with page/per_page.
-    Zoho only serves the first 2,000 records that way (page_token is required
-    beyond that), so ~99% of active subscriptions were never fetched and their
-    devices showed up as UNMAPPED.
-
-    This version asks Zoho for Active subscriptions only, via COQL, and pages
-    by id ("id > last id seen"), which has no 2,000 / 100,000 ceiling."""
+    """Read all Subscriptions with the direct Get Records API and keep the
+    Active ones. Pages with next_page_token so it isn't capped at 2,000
+    records (page/per_page alone stops there). Needs only the module READ
+    scope — no COQL scope."""
     headers = {"Authorization": f"Zoho-oauthtoken {token}"}
     rows = []
-    last_id = 0
+    page_token = None
     async with aiohttp.ClientSession() as session:
-        with tqdm(desc="Fetching Zoho active subscriptions") as bar:
+        with tqdm(desc="Fetching Zoho subscriptions") as bar:
             while True:
-                query = (
-                    f"select Device_Serial, Customer_Account, Status from {ZOHO_MODULE} "
-                    f"where Status = 'Active' and id > {last_id} "
-                    f"order by id asc limit {ZOHO_COQL_LIMIT}"
-                )
-                async with session.post(ZOHO_COQL_URL, headers=headers,
-                                        json={"select_query": query}) as r:
-                    if r.status == 204:  # no more rows
+                params = {"fields": ZOHO_FIELDS, "per_page": ZOHO_PER_PAGE}
+                if page_token:
+                    params["page_token"] = page_token
+                async with session.get(ZOHO_RECORDS_URL, headers=headers,
+                                       params=params) as r:
+                    if r.status == 204:  # no records
                         break
                     if r.status != 200:
                         body = await r.text()
-                        # FIX: fail loudly — a partial Zoho pull makes every
+                        # Fail loudly — a partial Zoho pull makes every
                         # missing device look UNMAPPED in the report.
                         raise RuntimeError(
-                            f"Zoho COQL failed | status={r.status} | body={body[:500]}"
+                            f"Zoho Get Records failed | status={r.status} | body={body[:500]}"
                         )
                     payload = await r.json()
                 data = payload.get("data", [])
                 for s in data:
+                    if (s.get("Status") or "").strip().lower() != "active":
+                        continue
                     serial = s.get("Device_Serial")
                     if serial is None:
                         continue
@@ -350,9 +348,17 @@ async def fetch_zoho_subs(token):
                         "account_name": lookup_name(s.get("Customer_Account")),
                     })
                 bar.update(len(data))
-                if not data or not payload.get("info", {}).get("more_records"):
+                info = payload.get("info", {})
+                if not data or not info.get("more_records"):
                     break
-                last_id = int(data[-1]["id"])
+                page_token = info.get("next_page_token")
+                if not page_token:
+                    # Zoho stops issuing page tokens at 100,000 records. Fail
+                    # loudly rather than send a report built on a partial pull.
+                    raise RuntimeError(
+                        f"Zoho returned more_records but no next_page_token after "
+                        f"{bar.n} records — Get Records ceiling reached"
+                    )
     df = pd.DataFrame(rows, columns=["Device_Serial", "account_id", "account_name"])
     # FIX: more than one active subscription per serial would duplicate the
     # ICCID row in the merge and double-count usage in the account summary.
