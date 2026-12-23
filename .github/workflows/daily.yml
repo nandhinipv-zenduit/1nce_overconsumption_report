@@ -15,10 +15,7 @@ jobs:
       # 1NCE
       ONE_NCE_USERNAME: ${{ secrets.ONE_NCE_USERNAME }}
       ONE_NCE_PASSWORD: ${{ secrets.ONE_NCE_PASSWORD }}
-      # Zenduit
-      ZENDU_EMAIL: ${{ secrets.ZENDU_EMAIL }}
-      ZENDU_PASSWORD: ${{ secrets.ZENDU_PASSWORD }}
-      # Zoho CRM
+      # Zoho Analytics ("Zenduit Devices" table) — refresh token needs scope ZohoAnalytics.data.read
       ZOHO_CLIENT_ID: ${{ secrets.ZOHO_CLIENT_ID }}
       ZOHO_CLIENT_SECRET: ${{ secrets.ZOHO_CLIENT_SECRET }}
       ZOHO_REFRESH_TOKEN: ${{ secrets.ZOHO_REFRESH_TOKEN }}
