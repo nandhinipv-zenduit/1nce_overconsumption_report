@@ -24,6 +24,16 @@ EMAIL_SENDER = os.getenv("GMAIL_USERNAME")  # the mailbox that granted consent
 EMAIL_TO = [
     "nandhinipv@zenduit.com","nikithavinod@zenduit.com","abidali@gofleet.com","yaseenshafiq@gofleet.com","rizamae@gofleet.com","amaansardar@zenduit.com"
 ]
+# Optional one-off run (Run workflow form). Blank = the normal daily report.
+# A one-off run emails only the first address above, not the whole team.
+REPORT_START = (os.getenv("REPORT_START") or "").strip()  # YYYY-MM-DD
+REPORT_END = (os.getenv("REPORT_END") or "").strip()      # YYYY-MM-DD, inclusive
+ICCID_PREFIXES = tuple(p.strip() for p in (os.getenv("ICCID_PREFIXES") or "").split(",") if p.strip())
+IS_ONE_OFF = bool(REPORT_START or REPORT_END or ICCID_PREFIXES)
+if IS_ONE_OFF:
+    EMAIL_TO = EMAIL_TO[:1]
+if bool(REPORT_START) != bool(REPORT_END):
+    raise RuntimeError("Fill in both the start date and the end date, or leave both blank")
 if not all([GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, GMAIL_REFRESH_TOKEN, EMAIL_SENDER]):
     raise RuntimeError(
         "❌ Gmail OAuth2 credentials not found in environment variables "
@@ -301,14 +311,16 @@ def fetch_zenduit_devices(token):
         "account_id",
         "account_name"
     ]]
-def send_email(overconsumption_count, unmapped_count, excel_buffer, nce_failed_count=0):
+def send_email(overconsumption_count, unmapped_count, excel_buffer, nce_failed_count=0, period=""):
     msg = EmailMessage()
-    msg["Subject"] = "Monthly SIM Usage Audit – Overconsumption Report"
+    msg["Subject"] = "Monthly SIM Usage Audit – Overconsumption Report" + (
+        f" (one-off, {period})" if IS_ONE_OFF else "")
     msg["From"] = EMAIL_SENDER
     msg["To"] = ", ".join(EMAIL_TO)
     msg.set_content(f"""
 Hello Team,
 Please find the monthly SIM usage audit report attached.
+Usage period: {period}
 Summary:
 - Overconsumption SIMs: {overconsumption_count}
 - ICCIDs not found in ZenduOne device list: {unmapped_count}
@@ -347,15 +359,26 @@ async def main():
     za_token = get_access_token()
     df_z_devices = fetch_zenduit_devices(za_token)
     print(f"✅ Zenduit devices fetched: {len(df_z_devices)}")
+    today = datetime.utcnow().date()
+    start_dt = today - timedelta(days=31)
+    end_dt = today - timedelta(days=1)
+    if REPORT_START:
+        start_dt = datetime.strptime(REPORT_START, "%Y-%m-%d").date()
+        end_dt = datetime.strptime(REPORT_END, "%Y-%m-%d").date()
+        if not start_dt <= end_dt < today:
+            raise RuntimeError("The start date must be before the end date, and the end date must be in the past")
+    print(f"📅 Usage period: {start_dt} to {end_dt}")
     print("🔹 Getting 1NCE token...")
     nce_token = get_1nce_token()
     print("🔹 Fetching all SIMs...")
     df_base = fetch_all_sims(nce_token)
     print(f"✅ Total SIMs fetched: {len(df_base)}")
-    today = datetime.utcnow().date()
-    start_dt = today - timedelta(days=31)
-    end_dt = today - timedelta(days=1)
-    print("🔹 Fetching 1NCE usage for all SIMs...")
+    if ICCID_PREFIXES:
+        df_base = df_base[df_base["ICCID"].fillna("").str.startswith(ICCID_PREFIXES)].reset_index(drop=True)
+        print(f"✅ SIMs in this one-off run: {len(df_base)}")
+        if df_base.empty:
+            raise RuntimeError("No SIMs match the ICCID prefixes")
+    print("🔹 Fetching 1NCE usage...")
     df_usage = await fetch_all_usage(nce_token, df_base["ICCID"].tolist(), start_dt, end_dt)
     df_base = df_base.merge(df_usage, on="ICCID", how="left")
     nce_failed = df_base["1NCE_fetch_status"].fillna("").str.startswith("failed")
@@ -419,6 +442,7 @@ async def main():
         unmapped_count=unmapped_iccid_count,
         excel_buffer=excel_buffer,
         nce_failed_count=nce_failed_count,
+        period=f"{start_dt} to {end_dt}",
     )
 # ==========================================================
 if __name__ == "__main__":
