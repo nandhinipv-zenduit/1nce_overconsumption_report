@@ -37,6 +37,8 @@ ONE_NCE = {
     "username": os.getenv("ONE_NCE_USERNAME"),
     "password": os.getenv("ONE_NCE_PASSWORD")
 }
+# 1NCE retires Management API v1 on 31 Dec 2026. Set ONE_NCE_API_VERSION=v2 to switch.
+ONE_NCE_API = os.getenv("ONE_NCE_API_VERSION") or "v1"
 BASE_ZENDUIT = "https://trax-admin-service.zenduit.com"
 ZENDU_EMAIL = os.getenv("ZENDU_EMAIL")
 ZENDU_PASSWORD = os.getenv("ZENDU_PASSWORD")
@@ -49,9 +51,10 @@ ZOHO_MODULE = "Subscriptions"
 ZOHO_PER_PAGE = 100
 LIST_CONCURRENCY = 6
 PAGE_SIZE = 100
-MAX_RPS = 15
+MAX_RPS = 10  # 1NCE default limit; 15 caused the 429 errors
 CONCURRENT_REQUESTS = 15
 USAGE_RETRIES = 4
+MAX_NCE_FAILED_SHARE = 0.05  # stop instead of emailing a report with no usage
 OUTPUT_EXCEL = r"C:\Users\suppo\PyCharmMiscProject\.venv\Billing_audit_engine\OP\final_overconsumption_report.xlsx"
 zenduit_session = requests.Session()
 # ==========================================================
@@ -112,9 +115,20 @@ def zenduit_auth():
         json={"Username": ZENDU_EMAIL, "Password": ZENDU_PASSWORD},
         timeout=30
     )
-    r.raise_for_status()
+    if r.status_code != 200:
+        raise RuntimeError(
+            f"Trax sign-in failed | status={r.status_code} | response={r.text[:300]}"
+        )
+    data = r.json()
+    if data.get("Require2FA"):
+        raise RuntimeError(
+            "Trax sign-in needs a 2FA code, which a scheduled job cannot enter. "
+            "Ask the Trax admin for an approved service account or API token."
+        )
+    if not data.get("Token"):
+        raise RuntimeError("Trax sign-in returned no token")
     zenduit_session.headers.update({
-        "Authorization": f"Bearer {r.json()['Token']}",
+        "Authorization": f"Bearer {data['Token']}",
         "Content-Type": "application/json"
     })
 # ==========================================================
@@ -126,7 +140,7 @@ def fetch_all_sims(token):
     rows = []
     while True:
         r = requests.get(
-            f"{ONE_NCE['url']}/management-api/v1/sims",
+            f"{ONE_NCE['url']}/management-api/{ONE_NCE_API}/sims",
             headers=headers,
             params={"page": page, "pageSize": PAGE_SIZE},
             timeout=30
@@ -154,11 +168,12 @@ async def fetch_usage(session, limiter, sem, token, iccid, start_dt, end_dt):
     indistinguishable from a SIM that really used nothing. Now it retries
     rate-limit / server errors and, if it still fails, returns usage=None
     plus the HTTP status so the row can be flagged instead of hidden."""
-    url = f"{ONE_NCE['url']}/management-api/v1/sims/{iccid}/usage"
+    url = f"{ONE_NCE['url']}/management-api/{ONE_NCE_API}/sims/{iccid}/usage"
     headers = {"Authorization": f"Bearer {token}"}
+    # 1NCE accepts dates only (YYYY-MM-DD). A time part returns 400.
     params = {
-        "start_dt": start_dt.strftime("%Y-%m-%dT00:00:00Z"),
-        "end_dt": end_dt.strftime("%Y-%m-%dT23:59:59Z")
+        "start_dt": start_dt.strftime("%Y-%m-%d"),
+        "end_dt": end_dt.strftime("%Y-%m-%d")
     }
     status, body = None, ""
     for attempt in range(1, USAGE_RETRIES + 1):
@@ -414,6 +429,9 @@ Nandhiv
 # MAIN
 # ==========================================================
 async def main():
+    # Check Trax first, so a sign-in problem fails in seconds, not after 12 minutes.
+    print("🔹 Checking Trax sign-in...")
+    zenduit_auth()
     print("🔹 Getting 1NCE token...")
     nce_token = get_1nce_token()
     print("🔹 Fetching all SIMs...")
@@ -428,7 +446,11 @@ async def main():
     nce_failed = df_base["1NCE_fetch_status"].fillna("").str.startswith("failed")
     print(f"⚠️ 1NCE usage failed for {nce_failed.sum()} SIMs")
     if nce_failed.any():
-        print(df_base.loc[nce_failed, "1NCE_fetch_status"].str[:20].value_counts().to_string())
+        print(df_base.loc[nce_failed, "1NCE_fetch_status"].str[:200].value_counts().head(5).to_string())
+    if nce_failed.mean() > MAX_NCE_FAILED_SHARE:
+        raise RuntimeError(
+            f"1NCE usage failed for {nce_failed.sum()} of {len(df_base)} SIMs — report not sent"
+        )
     print("🔹 Authenticating Zenduit...")
     zenduit_auth()
     print("🔹 Fetching Zenduit devices...")
