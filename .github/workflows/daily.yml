@@ -3,10 +3,24 @@ on:
   schedule:
     - cron: '0 12 * * *'
   workflow_dispatch:
+    inputs:
+      start_date:
+        description: 'Start date, YYYY-MM-DD (blank = last 31 days)'
+        required: false
+      end_date:
+        description: 'End date, YYYY-MM-DD, inclusive'
+        required: false
+      iccid_prefixes:
+        description: 'Only these ICCID prefixes, comma-separated (blank = all)'
+        required: false
 jobs:
   run-audit:
     runs-on: ubuntu-latest
     env:
+      # One-off run options (empty on the daily schedule)
+      REPORT_START: ${{ github.event.inputs.start_date }}
+      REPORT_END: ${{ github.event.inputs.end_date }}
+      ICCID_PREFIXES: ${{ github.event.inputs.iccid_prefixes }}
       # Gmail (OAuth2 via Gmail API — no app password)
       GMAIL_USERNAME: ${{ secrets.GMAIL_USERNAME }}
       GMAIL_CLIENT_ID: ${{ secrets.GMAIL_CLIENT_ID }}
