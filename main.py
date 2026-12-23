@@ -9,11 +9,11 @@ from aiohttp import ClientTimeout, TCPConnector
 from aiolimiter import AsyncLimiter
 from asyncio import Semaphore
 from requests.auth import HTTPBasicAuth
-from tqdm import tqdm
 from tqdm.asyncio import tqdm_asyncio
 import base64
 from email.message import EmailMessage
 from io import BytesIO
+import json
 # ==========================================================
 # GMAIL CONFIG (GLOBAL) — Gmail API + OAuth2 refresh token
 # ==========================================================
@@ -39,31 +39,31 @@ ONE_NCE = {
 }
 # 1NCE retires Management API v1 on 31 Dec 2026. Set ONE_NCE_API_VERSION=v2 to switch.
 ONE_NCE_API = os.getenv("ONE_NCE_API_VERSION") or "v1"
-BASE_ZENDUIT = "https://trax-admin-service.zenduit.com"
-ZENDU_EMAIL = os.getenv("ZENDU_EMAIL")
-ZENDU_PASSWORD = os.getenv("ZENDU_PASSWORD")
-# Subscriptions are read with the direct Get Records API (v2, page/per_page).
-# This is the method that fetched all ~98k active subscriptions through Aug 2026.
-# v3 page_token pagination is NOT used: it stops at 100,000 records and the
-# module holds ~194k (102k Active + 92k Deactivated).
-ZOHO_BASE_URL = "https://www.zohoapis.com/crm/v2"
-ZOHO_MODULE = "Subscriptions"
-ZOHO_PER_PAGE = 100
-LIST_CONCURRENCY = 6
+# Zenduit (Trax) devices are read from the Zoho Analytics table "Zenduit Devices"
+# instead of calling Trax Admin directly (Trax sits behind Cloudflare, which
+# blocks GitHub runners with a 403 challenge page).
+ZA_BASE_URL = "https://analyticsapi.zoho.com/restapi/v2"
+ZA_ORG_ID = os.getenv("ZOHO_ANALYTICS_ORG_ID") or "67409019"  # Fleet Solutions
+ZA_WORKSPACE_ID = os.getenv("ZOHO_ANALYTICS_WORKSPACE_ID") or "953790000013364003"  # Business Intelligence - GF & ZIT
+ZA_DEVICES_TABLE = "Zenduit Devices"
+ZA_POLL_SECONDS = 5
+ZA_MAX_WAIT_SECONDS = 600
 PAGE_SIZE = 100
 MAX_RPS = 10  # 1NCE default limit; 15 caused the 429 errors
 CONCURRENT_REQUESTS = 15
 USAGE_RETRIES = 4
 MAX_NCE_FAILED_SHARE = 0.05  # stop instead of emailing a report with no usage
 OUTPUT_EXCEL = r"C:\Users\suppo\PyCharmMiscProject\.venv\Billing_audit_engine\OP\final_overconsumption_report.xlsx"
-zenduit_session = requests.Session()
 # ==========================================================
 # AUTH
 # ==========================================================
-zoho_crm = {
-    "client_id": os.environ.get("ZOHO_CLIENT_ID"),
-    "client_secret": os.environ.get("ZOHO_CLIENT_SECRET"),
-    "refresh_token": os.environ.get("ZOHO_REFRESH_TOKEN"),
+# One Zoho OAuth client is used, for Zoho Analytics only (scope
+# ZohoAnalytics.data.read). The ZOHO_ANALYTICS_* secrets win if set; otherwise
+# the existing ZOHO_* secrets are used.
+zoho_analytics = {
+    "client_id": os.environ.get("ZOHO_ANALYTICS_CLIENT_ID") or os.environ.get("ZOHO_CLIENT_ID"),
+    "client_secret": os.environ.get("ZOHO_ANALYTICS_CLIENT_SECRET") or os.environ.get("ZOHO_CLIENT_SECRET"),
+    "refresh_token": os.environ.get("ZOHO_ANALYTICS_REFRESH_TOKEN") or os.environ.get("ZOHO_REFRESH_TOKEN"),
 }
 def get_1nce_token():
     r = requests.post(
@@ -74,13 +74,14 @@ def get_1nce_token():
     )
     r.raise_for_status()
     return r.json()["access_token"]
-def get_access_token():
+def get_access_token(creds=None, label="Zoho Analytics"):
+    creds = creds or zoho_analytics
     r = requests.post(
         "https://accounts.zoho.com/oauth/v2/token",
         data={
-            "refresh_token": zoho_crm["refresh_token"],
-            "client_id": zoho_crm["client_id"],
-            "client_secret": zoho_crm["client_secret"],
+            "refresh_token": creds["refresh_token"],
+            "client_id": creds["client_id"],
+            "client_secret": creds["client_secret"],
             "grant_type": "refresh_token"
         },
         timeout=30
@@ -88,7 +89,7 @@ def get_access_token():
     data = r.json()
     if r.status_code != 200 or "access_token" not in data:
         raise RuntimeError(
-            f"Zoho OAuth failed | status={r.status_code} | response={data}"
+            f"{label} OAuth failed | status={r.status_code} | response={data}"
         )
     return data["access_token"]
 def get_gmail_access_token():
@@ -109,28 +110,6 @@ def get_gmail_access_token():
             f"Gmail OAuth failed | status={r.status_code} | response={data}"
         )
     return data["access_token"]
-def zenduit_auth():
-    r = zenduit_session.post(
-        f"{BASE_ZENDUIT}/Auth/Authenticate",
-        json={"Username": ZENDU_EMAIL, "Password": ZENDU_PASSWORD},
-        timeout=30
-    )
-    if r.status_code != 200:
-        raise RuntimeError(
-            f"Trax sign-in failed | status={r.status_code} | response={r.text[:300]}"
-        )
-    data = r.json()
-    if data.get("Require2FA"):
-        raise RuntimeError(
-            "Trax sign-in needs a 2FA code, which a scheduled job cannot enter. "
-            "Ask the Trax admin for an approved service account or API token."
-        )
-    if not data.get("Token"):
-        raise RuntimeError("Trax sign-in returned no token")
-    zenduit_session.headers.update({
-        "Authorization": f"Bearer {data['Token']}",
-        "Content-Type": "application/json"
-    })
 # ==========================================================
 # 1NCE SIM INVENTORY (BASE)
 # ==========================================================
@@ -222,63 +201,93 @@ async def fetch_all_usage(token, iccids, start_dt, end_dt):
             results.append(await f)
         return pd.DataFrame(results, columns=["ICCID", "1NCE_MB_T31_T1", "1NCE_fetch_status"])
 # ==========================================================
-# ZENDUIT
+# ZENDUIT DEVICES (from Zoho Analytics)
 # ==========================================================
-def _zenduit_post_with_retry(path, timeout, retries=4, backoff=15):
-    """POST to a Zenduit admin-service endpoint, retrying on transient
-    server-side failures (502/503/504 and connection/timeout errors)."""
-    last_exc = None
-    for attempt in range(1, retries + 1):
-        try:
-            r = zenduit_session.post(f"{BASE_ZENDUIT}{path}", json={}, timeout=timeout)
-            if r.status_code in (502, 503, 504):
-                print(
-                    f"⏳ Zenduit {path} returned {r.status_code} "
-                    f"(attempt {attempt}/{retries}) — retrying in {backoff}s..."
-                )
-                last_exc = requests.exceptions.HTTPError(
-                    f"{r.status_code} from {path}", response=r
-                )
-                if attempt < retries:
-                    time.sleep(backoff)
-                continue
-            r.raise_for_status()
-            return r
-        except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError) as e:
-            print(f"⏳ Zenduit {path} connection error (attempt {attempt}/{retries}): {e}")
-            last_exc = e
-            if attempt < retries:
-                time.sleep(backoff)
-    raise RuntimeError(f"Zenduit {path} failed after {retries} attempts") from last_exc
-def fetch_zenduit_devices():
-    print("Fetching Zenduit devices...")
-    r = _zenduit_post_with_retry("/Device/GetAll", timeout=120)
-    df = pd.json_normalize(r.json())
-    df = df.rename(columns={
-        "ICCID": "ICCID",
-        "Serial": "Device_Serial",
-        "DataPlan": "Zenduit_Data_Plan",
-        "CompanyId": "CompanyId"
-    })
-    df["ICCID"] = df["ICCID"].astype(str).str.strip()
-    df["Device_Serial"] = df["Device_Serial"].astype(str).str.strip()
-    # FIX: astype(str) turns missing values into the strings "None"/"nan"
-    df.loc[df["ICCID"].isin(["None", "nan", ""]), "ICCID"] = None
-    df.loc[df["Device_Serial"].isin(["None", "nan", ""]), "Device_Serial"] = None
+def _za_request(token, url, params=None, timeout=120):
+    r = requests.get(
+        url,
+        headers={
+            "Authorization": f"Zoho-oauthtoken {token}",
+            "ZANALYTICS-ORGID": ZA_ORG_ID,
+        },
+        params=params,
+        timeout=timeout
+    )
+    if r.status_code != 200:
+        hint = ""
+        if r.status_code in (401, 403) or "scope" in r.text.lower():
+            hint = (
+                " | The Zoho token probably lacks the ZohoAnalytics.data.read scope: "
+                "create a refresh token with that scope and store it as ZOHO_REFRESH_TOKEN."
+            )
+        raise RuntimeError(
+            f"Zoho Analytics request failed | status={r.status_code} | "
+            f"url={url} | response={r.text[:300]}{hint}"
+        )
+    return r
+def za_export_sql(token, sql):
+    """Run a SELECT in Zoho Analytics through the asynchronous bulk export API
+    (create job -> poll -> download) and return the result as a DataFrame of
+    strings. Strings matter: ICCIDs are 19-20 digit numbers."""
+    r = _za_request(
+        token,
+        f"{ZA_BASE_URL}/bulk/workspaces/{ZA_WORKSPACE_ID}/data",
+        params={"CONFIG": json.dumps({"sqlQuery": sql, "responseFormat": "csv"})}
+    )
+    job_id = r.json()["data"]["jobId"]
+    job_url = f"{ZA_BASE_URL}/bulk/workspaces/{ZA_WORKSPACE_ID}/exportjobs/{job_id}"
+    deadline = time.time() + ZA_MAX_WAIT_SECONDS
+    while True:
+        info = _za_request(token, job_url).json()["data"]
+        code = str(info.get("jobCode"))
+        if code == "1004":  # completed
+            break
+        if code in ("1003", "1005"):  # error / not found
+            raise RuntimeError(f"Zoho Analytics export job {job_id} failed | {info}")
+        if time.time() > deadline:
+            raise RuntimeError(
+                f"Zoho Analytics export job {job_id} not finished after "
+                f"{ZA_MAX_WAIT_SECONDS}s | last status={info}"
+            )
+        time.sleep(ZA_POLL_SECONDS)
+    r = _za_request(token, f"{job_url}/data", timeout=300)
+    return pd.read_csv(
+        BytesIO(r.content), dtype=str, keep_default_na=False, encoding="utf-8-sig"
+    )
+def fetch_zenduit_devices(token):
+    """Read the device list from the Zoho Analytics table "Zenduit Devices".
+    Column mapping (Analytics -> report):
+      SIM -> ICCID, Serial -> Device_Serial, Data_Plan -> Zenduit_Data_Plan,
+      Company_Name -> CompanyName,
+      Internal_crm_account_id -> account_id, Internal_account_name -> account_name.
+    The account columns replace the old Zoho CRM Subscriptions lookup."""
+    print(f'Fetching "{ZA_DEVICES_TABLE}" from Zoho Analytics...')
+    df = za_export_sql(
+        token,
+        'select "SIM", "Serial", "serial_number", "Data_Plan", "Company_Name", "CreationDate", '
+        '"Internal_crm_account_id", "Internal_account_name" '
+        f'from "{ZA_DEVICES_TABLE}"'
+    )
+    if df.empty:
+        # An empty device list would flag every SIM as overconsuming / unmapped.
+        raise RuntimeError(f'Zoho Analytics table "{ZA_DEVICES_TABLE}" returned 0 rows — report not sent')
+    # The table is a synced copy of Trax, so show how recent it is.
+    print(f"ℹ️ Rows: {len(df)} | newest device CreationDate in table: {df['CreationDate'].max()}")
+    for col in ("SIM", "Serial", "serial_number", "Company_Name",
+                "Internal_crm_account_id", "Internal_account_name"):
+        df[col] = df[col].astype(str).str.strip()
+        df.loc[df[col].isin(["None", "nan", "null", ""]), col] = None
+    df["ICCID"] = df["SIM"]
+    # "Serial" is the Trax serial; a few device types leave it blank and only
+    # fill "serial_number" (e.g. IMEI), so fall back to that.
+    df["Device_Serial"] = df["Serial"].fillna(df["serial_number"])
+    df["CompanyName"] = df["Company_Name"]
+    df["account_id"] = df["Internal_crm_account_id"]
+    df["account_name"] = df["Internal_account_name"]
     df["Zenduit_Data_Plan"] = pd.to_numeric(
-        df["Zenduit_Data_Plan"],
+        df["Data_Plan"],
         errors="coerce"
     ).fillna(0)
-    print("Fetching companies...")
-    r_comp = _zenduit_post_with_retry("/Company/GetAll", timeout=60)
-    df_companies = pd.json_normalize(r_comp.json())
-    df_companies = df_companies[["Id", "Name"]].rename(
-        columns={
-            "Id": "CompanyId",
-            "Name": "CompanyName"
-        }
-    )
-    df = df.merge(df_companies, on="CompanyId", how="left")
     df = (
         df[df["ICCID"].notna()]
           .sort_values("Zenduit_Data_Plan", ascending=False)
@@ -288,106 +297,10 @@ def fetch_zenduit_devices():
         "ICCID",
         "Device_Serial",
         "Zenduit_Data_Plan",
-        "CompanyName"
+        "CompanyName",
+        "account_id",
+        "account_name"
     ]]
-def fetch_zenduit_usage(start_dt, end_dt, retries=3, timeout=180):
-    """FIX: used to return an empty DataFrame on failure, which silently set
-    every Zenduit usage to 0 and still emailed the report. Now it raises."""
-    payload = {
-        "DateFrom": f"{start_dt}T00:00:00Z",
-        "DateTo": f"{end_dt}T23:59:59Z"
-    }
-    last_exc = None
-    for attempt in range(1, retries + 1):
-        try:
-            print(f"Fetching Zenduit usage (attempt {attempt})...")
-            r = zenduit_session.post(
-                f"{BASE_ZENDUIT}/DataUsage/Get",
-                json=payload,
-                timeout=timeout
-            )
-            r.raise_for_status()
-            df = pd.DataFrame([
-                {
-                    "ICCID": str(d.get("ICCID")).strip(),
-                    "Zenduit_Usage_MB": d.get("Usage", 0),
-                    "Zenduit_BillingStatus": d.get("BillingStatus")
-                }
-                for d in r.json()
-            ], columns=["ICCID", "Zenduit_Usage_MB", "Zenduit_BillingStatus"])
-            print(f"✅ Zenduit usage fetched: {len(df)} records")
-            return df
-        except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError) as e:
-            print(f"⏳ Zenduit usage timeout/connection error (attempt {attempt}/{retries})")
-            last_exc = e
-    raise RuntimeError("Zenduit usage failed after retries — report not sent") from last_exc
-# ==========================================================
-# ZOHO
-# ==========================================================
-def lookup_name(v): return v.get("name") if isinstance(v, dict) else None
-def lookup_id(v): return v.get("id") if isinstance(v, dict) else None
-async def fetch_zoho_subs(token):
-    """Page through all Subscriptions with the direct Get Records API and keep
-    the Active ones. Same logic as the Aug 2026 version, except a Zoho error
-    now stops the run instead of silently returning 0 subscriptions."""
-    headers = {"Authorization": f"Zoho-oauthtoken {token}"}
-    page = 1
-    rows = []
-    async with aiohttp.ClientSession() as session:
-        while True:
-            tasks = [
-                session.get(
-                    f"{ZOHO_BASE_URL}/{ZOHO_MODULE}",
-                    headers=headers,
-                    params={"page": p, "per_page": ZOHO_PER_PAGE}
-                )
-                for p in range(page, page + LIST_CONCURRENCY)
-            ]
-            responses = await asyncio.gather(*tasks)
-            stop = False
-            for offset, r in enumerate(tqdm(responses, desc=f"Fetching Zoho subs (page {page})")):
-                if stop:
-                    r.release()
-                    continue
-                if r.status == 204:  # past the last page
-                    stop = True
-                    continue
-                if r.status != 200:
-                    body = await r.text()
-                    # Fail loudly — a partial or empty Zoho pull makes every
-                    # device look UNMAPPED in the report.
-                    raise RuntimeError(
-                        f"Zoho Get Records failed | status={r.status} | "
-                        f"page={page + offset} | body={body[:500]}"
-                    )
-                payload = await r.json()
-                data = payload.get("data", [])
-                if not data:
-                    stop = True
-                    continue
-                for s in data:
-                    if (s.get("Status") or "").lower() != "active":
-                        continue
-                    serial = s.get("Device_Serial")
-                    if serial is None:
-                        continue
-                    rows.append({
-                        "Device_Serial": str(serial).strip(),
-                        "account_id": lookup_id(s.get("Customer_Account")),
-                        "account_name": lookup_name(s.get("Customer_Account"))
-                    })
-                if len(data) < ZOHO_PER_PAGE:
-                    stop = True
-            if stop:
-                break
-            page += LIST_CONCURRENCY
-    df = pd.DataFrame(rows, columns=["Device_Serial", "account_id", "account_name"])
-    # FIX: more than one active subscription per serial would duplicate the
-    # ICCID row in the merge and double-count usage in the account summary.
-    dupes = df[df.duplicated("Device_Serial", keep=False)]
-    if not dupes.empty:
-        print(f"⚠️ {dupes['Device_Serial'].nunique()} serials have >1 active subscription — keeping the first")
-    return df.drop_duplicates("Device_Serial", keep="first")
 def send_email(overconsumption_count, unmapped_count, excel_buffer, nce_failed_count=0):
     msg = EmailMessage()
     msg["Subject"] = "Monthly SIM Usage Audit – Overconsumption Report"
@@ -429,9 +342,11 @@ Nandhiv
 # MAIN
 # ==========================================================
 async def main():
-    # Check Trax first, so a sign-in problem fails in seconds, not after 12 minutes.
-    print("🔹 Checking Trax sign-in...")
-    zenduit_auth()
+    # Check Zoho Analytics first, so a token/scope problem fails in seconds, not after 12 minutes.
+    print("🔹 Fetching Zenduit devices from Zoho Analytics...")
+    za_token = get_access_token()
+    df_z_devices = fetch_zenduit_devices(za_token)
+    print(f"✅ Zenduit devices fetched: {len(df_z_devices)}")
     print("🔹 Getting 1NCE token...")
     nce_token = get_1nce_token()
     print("🔹 Fetching all SIMs...")
@@ -451,32 +366,11 @@ async def main():
         raise RuntimeError(
             f"1NCE usage failed for {nce_failed.sum()} of {len(df_base)} SIMs — report not sent"
         )
-    print("🔹 Authenticating Zenduit...")
-    zenduit_auth()
-    print("🔹 Fetching Zenduit devices...")
-    df_z_devices = fetch_zenduit_devices()
-    print(f"✅ Zenduit devices fetched: {len(df_z_devices)}")
-    print("🔹 Fetching Zenduit usage...")
-    df_z_usage = fetch_zenduit_usage(start_dt, end_dt)
-    df_z_usage = (
-        df_z_usage
-        .groupby("ICCID", as_index=False)
-        .agg(
-            Zenduit_Usage_MB=("Zenduit_Usage_MB", "sum"),
-            Zenduit_BillingStatus=("Zenduit_BillingStatus", "first")
-        )
-    )
-    df_base = (
-        df_base
-        .merge(df_z_devices, on="ICCID", how="left")
-        .merge(df_z_usage, on="ICCID", how="left")
-    )
-    df_base["Zenduit_Usage_MB"] = df_base["Zenduit_Usage_MB"].fillna(0)
-    print("🔹 Fetching Zoho subscriptions...")
-    zoho_token = get_access_token()
-    df_zoho = await fetch_zoho_subs(zoho_token)
-    print(f"✅ Zoho active subscriptions fetched: {len(df_zoho)}")
-    df_base = df_base.merge(df_zoho, on="Device_Serial", how="left")
+    # Trax per-SIM usage (Zenduit_Usage_MB / Zenduit_BillingStatus) is no longer
+    # in the report: the Analytics table has no MB usage for the T31-T1 window.
+    df_base = df_base.merge(df_z_devices, on="ICCID", how="left")
+    # account_id / account_name now come with the device row (Internal CRM
+    # mapping in "Zenduit Devices"), not from Zoho CRM Subscriptions.
     # FIX: only fill usage with 0 where 1NCE actually answered; failed rows
     # are flagged rather than reported as 0 MB.
     nce_ok = ~df_base["1NCE_fetch_status"].fillna("").str.startswith("failed")
@@ -501,8 +395,7 @@ async def main():
         .groupby(["account_id", "account_name"], dropna=False)
         .agg(
             iccid_count=("ICCID", "nunique"),
-            one_nce_usage_mb=("1NCE_MB_T31_T1", "sum"),
-            zenduit_usage_mb=("Zenduit_Usage_MB", "sum")
+            one_nce_usage_mb=("1NCE_MB_T31_T1", "sum")
         )
         .reset_index()
     )
