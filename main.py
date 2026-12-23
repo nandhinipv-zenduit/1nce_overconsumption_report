@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import asyncio
 import aiohttp
@@ -75,6 +76,17 @@ zoho_analytics = {
     "client_secret": os.environ.get("ZOHO_ANALYTICS_CLIENT_SECRET") or os.environ.get("ZOHO_CLIENT_SECRET"),
     "refresh_token": os.environ.get("ZOHO_ANALYTICS_REFRESH_TOKEN") or os.environ.get("ZOHO_REFRESH_TOKEN"),
 }
+def _iccid_key(value):
+    """Key used to match a carrier ICCID to the SIM stored in Zenduit Devices.
+    The same SIM is written two ways: 19 digits (as Monogoto and 1NCE report
+    it) or 20 digits with the check digit on the end (as it is often typed
+    into Zenduit), sometimes with a trailing 'F'. Comparing the first 19
+    digits matches both. Checked 23 Dec 2026: exact matching found a device
+    for only 150 of 1,104 Monogoto SIMs; this key finds 661."""
+    digits = re.sub(r"\D", "", "" if value is None else str(value))
+    if len(digits) >= 19:
+        return digits[:19]
+    return digits or None
 def get_1nce_token():
     r = requests.post(
         f"{ONE_NCE['url']}/management-api/oauth/token",
@@ -267,14 +279,15 @@ def za_export_sql(token, sql):
 def fetch_zenduit_devices(token):
     """Read the device list from the Zoho Analytics table "Zenduit Devices".
     Column mapping (Analytics -> report):
-      SIM -> ICCID, Serial -> Device_Serial, Data_Plan -> Zenduit_Data_Plan,
+      SIM -> Zenduit_SIM (matched to the 1NCE ICCID on its first 19 digits),
+      Serial -> Device_Serial, Data_Plan -> Zenduit_Data_Plan,
       Company_Name -> CompanyName,
       Internal_crm_account_id -> account_id, Internal_account_name -> account_name.
     The account columns replace the old Zoho CRM Subscriptions lookup."""
     print(f'Fetching "{ZA_DEVICES_TABLE}" from Zoho Analytics...')
     df = za_export_sql(
         token,
-        'select "SIM", "Serial", "serial_number", "Data_Plan", "Company_Name", "CreationDate", '
+        'select "SIM", "Serial", "serial_number", "Data_Plan", "Company_Name", "CreationDate", "Status", '
         '"Internal_crm_account_id", "Internal_account_name" '
         f'from "{ZA_DEVICES_TABLE}"'
     )
@@ -287,7 +300,8 @@ def fetch_zenduit_devices(token):
                 "Internal_crm_account_id", "Internal_account_name"):
         df[col] = df[col].astype(str).str.strip()
         df.loc[df[col].isin(["None", "nan", "null", ""]), col] = None
-    df["ICCID"] = df["SIM"]
+    df["Zenduit_SIM"] = df["SIM"]
+    df["ICCID_KEY"] = df["SIM"].map(_iccid_key)
     # "Serial" is the Trax serial; a few device types leave it blank and only
     # fill "serial_number" (e.g. IMEI), so fall back to that.
     df["Device_Serial"] = df["Serial"].fillna(df["serial_number"])
@@ -298,13 +312,17 @@ def fetch_zenduit_devices(token):
         df["Data_Plan"],
         errors="coerce"
     ).fillna(0)
+    # Where one SIM sits on several device rows, prefer an Active device,
+    # then the highest data plan.
+    df["_active"] = df["Status"].astype(str).str.strip().str.lower().eq("active")
     df = (
-        df[df["ICCID"].notna()]
-          .sort_values("Zenduit_Data_Plan", ascending=False)
-          .drop_duplicates(subset=["ICCID"], keep="first")
+        df[df["ICCID_KEY"].notna()]
+          .sort_values(["_active", "Zenduit_Data_Plan"], ascending=False)
+          .drop_duplicates(subset=["ICCID_KEY"], keep="first")
     )
     return df[[
-        "ICCID",
+        "ICCID_KEY",
+        "Zenduit_SIM",
         "Device_Serial",
         "Zenduit_Data_Plan",
         "CompanyName",
@@ -391,7 +409,10 @@ async def main():
         )
     # Trax per-SIM usage (Zenduit_Usage_MB / Zenduit_BillingStatus) is no longer
     # in the report: the Analytics table has no MB usage for the T31-T1 window.
-    df_base = df_base.merge(df_z_devices, on="ICCID", how="left")
+    # Matched on the first 19 digits of the ICCID (see _iccid_key).
+    df_base["ICCID_KEY"] = df_base["ICCID"].map(_iccid_key)
+    df_base = df_base.merge(df_z_devices, on="ICCID_KEY", how="left")
+    print(f"✅ SIMs matched to a Zenduit device: {int(df_base['Zenduit_SIM'].notna().sum())} of {len(df_base)}")
     # account_id / account_name now come with the device row (Internal CRM
     # mapping in "Zenduit Devices"), not from Zoho CRM Subscriptions.
     # FIX: only fill usage with 0 where 1NCE actually answered; failed rows
@@ -405,11 +426,11 @@ async def main():
         "Consumption"
     ] = "Overconsumption"
     df_base.loc[df_base["1NCE_MB_T31_T1"].isna(), "Consumption"] = "1NCE usage fetch failed"
-    device_iccids = set(df_z_devices["ICCID"].dropna().astype(str).str.strip())
+    device_keys = set(df_z_devices["ICCID_KEY"].dropna())
     df_no_customer_in_zenduone = df_base[
-        df_base["ICCID"].notna() &
-        ~df_base["ICCID"].astype(str).str.strip().isin(device_iccids)
-        ]
+        df_base["ICCID"].notna() & ~df_base["ICCID_KEY"].isin(device_keys)
+    ].drop(columns=["ICCID_KEY"])
+    df_base = df_base.drop(columns=["ICCID_KEY"])
     df_base["account_key"] = df_base["account_id"].fillna(
         "UNMAPPED_" + df_base["ICCID"].fillna("")
     )
